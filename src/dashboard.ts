@@ -1,3 +1,7 @@
+import { getGlobalLogBuffer } from '@galaxy-stack/orbit-logger';
+import { onRequestTelemetry } from '@galaxy-stack/orbit-core';
+import { EventBus } from '@galaxy-stack/orbit-event-bus';
+
 export interface DashboardConfig {
   title?: string;
   port?: number;
@@ -46,11 +50,60 @@ export interface MetricsSnapshot {
   cpuUsage: number;
 }
 
+export interface RouteStat {
+  method: string;
+  path: string;
+  count: number;
+  totalDurationMs: number;
+  avgDurationMs: number;
+  errors: number;
+  lastStatus: number;
+  lastSeen: number;
+}
+
+export interface ErrorGroup {
+  key: string;
+  type: string;
+  message: string;
+  count: number;
+  firstSeen: number;
+  lastSeen: number;
+  lastStack?: string;
+}
+
+export interface StatusCounts {
+  '2xx': number;
+  '3xx': number;
+  '4xx': number;
+  '5xx': number;
+}
+
+export interface TopologyNode {
+  id: string;
+  type: 'module' | 'controller' | 'provider';
+  module: string;
+}
+
+export interface TopologyEdge {
+  from: string;
+  to: string;
+  kind: 'imports' | 'exports' | 'controller' | 'provider';
+}
+
+export interface Topology {
+  nodes: TopologyNode[];
+  edges: TopologyEdge[];
+}
+
 export interface DashboardData {
   routes: RouteInfo[];
   providers: ProviderInfo[];
   modules: ModuleInfo[];
   metrics: MetricsSnapshot[];
+  routeStats: RouteStat[];
+  statusCodes: StatusCounts;
+  errorGroups: ErrorGroup[];
+  topology: Topology;
 }
 
 const DEFAULT_CONFIG: Required<DashboardConfig> = {
@@ -69,12 +122,57 @@ export class DevtoolsDashboard {
     providers: [],
     modules: [],
     metrics: [],
+    routeStats: [],
+    statusCodes: { '2xx': 0, '3xx': 0, '4xx': 0, '5xx': 0 },
+    errorGroups: [],
+    topology: { nodes: [], edges: [] },
   };
+
+  private requestLog: Array<{ time: number; route: string; status: number; durationMs: number }> = [];
+  private maxRequestLog = 2000;
   private metricsHistory: MetricsSnapshot[] = [];
   private maxHistorySize = 60;
 
+  private unsubscribeTelemetry?: () => void;
+  private container?: unknown;
+  private eventBus?: { listenerCount?(event: string): number };
+
+  /** Optional container access for the GraphQL schema explorer + event-bus wiring. */
+  setContainer(container: unknown): void {
+    this.container = container;
+    try {
+      const c = container as { resolve(token: unknown): unknown };
+      const bus = c.resolve(EventBus);
+      this.eventBus = bus as any;
+    } catch {
+      // event-bus not installed
+    }
+  }
+
+  private eventWiring?: { wiring: Array<{ event: string; handlers: Array<{ handler: string }> }> };
+
+  /** Publish event-bus wiring (called by the bus on registration when available). */
+  setEventWiring(wiring: { wiring: Array<{ event: string; handlers: Array<{ handler: string }> }> }): void {
+    this.eventWiring = wiring;
+  }
+
+  private findGraphQLSchema(): unknown {
+    if (!this.container) return undefined;
+    const c = this.container as { resolve(token: unknown): unknown };
+    try {
+      const handler = c.resolve('GraphQLHandler');
+      return (handler as { getSchema?(): unknown })?.getSchema?.() ?? undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   constructor(config: DashboardConfig = {}) {
     this.config = { ...DEFAULT_CONFIG, ...config };
+    this.unsubscribeTelemetry = onRequestTelemetry((t) => {
+      this.recordRequest({ method: t.method, path: t.path }, t.status, t.durationMs);
+      if (t.error) this.recordError(t.error);
+    });
   }
 
   setRoutes(routes: RouteInfo[]): void {
@@ -87,6 +185,39 @@ export class DevtoolsDashboard {
 
   setModules(modules: ModuleInfo[]): void {
     this.data.modules = modules;
+    this.rebuildTopology();
+  }
+
+  /** Module topology: nodes for modules/controllers/providers, edges for wiring. */
+  private rebuildTopology(): void {
+    const nodes: TopologyNode[] = [];
+    const edges: TopologyEdge[] = [];
+    const seenNodes = new Set<string>();
+
+    const addNode = (id: string, type: TopologyNode['type'], module: string): void => {
+      if (seenNodes.has(id)) return;
+      seenNodes.add(id);
+      nodes.push({ id, type, module });
+    };
+
+    for (const mod of this.data.modules) {
+      const name = mod.name;
+      addNode(`module:${name}`, 'module', name);
+      for (const controller of mod.controllers ?? []) {
+        addNode(`provider:${controller}`, 'controller', name);
+        edges.push({ from: `module:${name}`, to: `provider:${controller}`, kind: 'controller' });
+      }
+      for (const provider of mod.providers ?? []) {
+        addNode(`provider:${provider}`, 'provider', name);
+        edges.push({ from: `module:${name}`, to: `provider:${provider}`, kind: 'provider' });
+      }
+      for (const imported of mod.imports ?? []) {
+        if (imported.startsWith('Object') || imported === 'undefined') continue;
+        addNode(`module:${imported}`, 'module', imported);
+        edges.push({ from: `module:${name}`, to: `module:${imported}`, kind: 'imports' });
+      }
+    }
+    this.data.topology = { nodes, edges };
   }
 
   pushMetrics(metrics: Omit<MetricsSnapshot, 'timestamp'>): void {
@@ -102,6 +233,76 @@ export class DevtoolsDashboard {
     }
     
     this.data.metrics = this.metricsHistory;
+  }
+
+  private eventBusWiring: Array<{ event: string; handlers: Array<{ handler: string }> }> = [];
+
+  setEventBusWiring(wiring: Array<{ event: string; handlers: Array<{ handler: string }> }>): void {
+    this.eventBusWiring = wiring;
+  }
+
+  setGraphQLSchemaGraph(graph: { nodes: unknown[]; edges: unknown[] }): void {
+    this.graphqlSchemaGraph = graph;
+  }
+
+  private graphqlSchemaGraph?: { nodes: unknown[]; edges: unknown[] };
+
+  /** Record a completed request: status bucket + per-route stats. */
+  recordRequest(route: { method: string; path: string }, status: number, durationMs: number): void {
+    const bucket = status >= 500 ? '5xx' : status >= 400 ? '4xx' : status >= 300 ? '3xx' : '2xx';
+    this.data.statusCodes[bucket] += 1;
+
+    let stat = this.data.routeStats.find(
+      (s) => s.method === route.method && s.path === route.path
+    );
+    if (!stat) {
+      stat = {
+        method: route.method,
+        path: route.path,
+        count: 0,
+        totalDurationMs: 0,
+        avgDurationMs: 0,
+        errors: 0,
+        lastStatus: status,
+        lastSeen: Date.now(),
+      };
+      this.data.routeStats.push(stat);
+    }
+    stat.count += 1;
+    stat.totalDurationMs += durationMs;
+    stat.avgDurationMs = stat.totalDurationMs / stat.count;
+    stat.lastStatus = status;
+    stat.lastSeen = Date.now();
+    if (status >= 400) stat.errors += 1;
+    this.data.routeStats.sort((a, b) => b.count - a.count);
+
+    this.requestLog.push({ time: Date.now(), route: `${route.method} ${route.path}`, status, durationMs });
+    if (this.requestLog.length > this.maxRequestLog) {
+      this.requestLog.splice(0, this.requestLog.length - this.maxRequestLog);
+    }
+  }
+
+  /** Group an error by type+message for the errors panel. */
+  recordError(error: { name: string; message: string; stack?: string }): void {
+    const key = `${error.name}:${error.message}`;
+    let group = this.data.errorGroups.find((g) => g.key === key);
+    if (!group) {
+      group = { key, type: error.name, message: error.message, count: 0, firstSeen: Date.now(), lastSeen: Date.now(), lastStack: error.stack };
+      this.data.errorGroups.push(group);
+    }
+    group.count += 1;
+    group.lastSeen = Date.now();
+    group.lastStack = error.stack ?? group.lastStack;
+    this.data.errorGroups.sort((a, b) => b.count - a.count);
+  }
+
+  /** Aggregated request log entries (time, route, status, duration). */
+  requests(): Array<{ time: number; route: string; status: number; durationMs: number }> {
+    return this.requestLog;
+  }
+
+  statusCodes(): StatusCounts {
+    return this.data.statusCodes;
   }
 
   generateHtml(): string {
@@ -442,10 +643,179 @@ export class DevtoolsDashboard {
         });
       }
       
+      if (url.pathname === `${this.config.path}/api/modules`) {
+        return new Response(JSON.stringify({ modules: this.data.modules }), {
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      
+      if (url.pathname === `${this.config.path}/api/event-bus`) {
+        return new Response(JSON.stringify({ wiring: this.eventBusWiring }), {
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      
+      if (url.pathname === `${this.config.path}/api/graphql/schema-graph`) {
+        return new Response(JSON.stringify(this.graphqlSchemaGraph ?? { nodes: [], edges: [] }), {
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      
+      if (url.pathname === `${this.config.path}/api/modules`) {
+        return new Response(JSON.stringify({ modules: this.data.modules }), {
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      if (url.pathname === `${this.config.path}/api/event-bus`) {
+        return new Response(JSON.stringify(this.eventWiring ?? { wiring: [] }), {
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      if (url.pathname === `${this.config.path}/api/graphql/schema-graph`) {
+        const schema = this.findGraphQLSchema() as {
+          getQueryType?(): unknown;
+          getTypeMap?(): Record<string, { name: string; toString(): string }>;
+        } | undefined;
+        if (!schema) {
+          return new Response(JSON.stringify({ nodes: [], edges: [] }), {
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        const typeMap = schema.getTypeMap?.() ?? {};
+        const nodes: Array<{ name: string; kind: string }> = [];
+        const edges: Array<{ from: string; to: string; via: string }> = [];
+        for (const [name, type] of Object.entries(typeMap)) {
+          if (name.startsWith('__')) continue;
+          const kind = ['Query', 'Mutation', 'Subscription'].includes(name) ? 'root' : 'type';
+          nodes.push({ name, kind });
+          const fields = (type as any).getFields?.() ?? {};
+          for (const [, field] of Object.entries(fields as Record<string, any>)) {
+            const fieldType = field?.type?.toString?.() ?? '';
+            const named = fieldType.replace(/[\[\]!]/g, '');
+            if (typeMap[named] && named !== name) {
+              edges.push({ from: name, to: named, via: 'field' });
+            }
+          }
+        }
+        return new Response(JSON.stringify({ nodes, edges }), {
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      if (url.pathname === `${this.config.path}/api/topology`) {
+        return new Response(JSON.stringify(this.data.topology), {
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      if (url.pathname === `${this.config.path}/api/schema`) {
+        const schema = this.findGraphQLSchema();
+        if (!schema) {
+          return new Response(JSON.stringify({ sdl: null, message: 'GraphQLModule is not installed' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        const { printSchema } = require('graphql');
+        return new Response(JSON.stringify({ sdl: printSchema(schema) }), {
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      if (url.pathname === `${this.config.path}/api/requests`) {
+        return new Response(JSON.stringify({ requests: this.requestLog }), {
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      
+      if (url.pathname === `${this.config.path}/api/errors`) {
+        return new Response(JSON.stringify({ groups: this.data.errorGroups }), {
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      
+      if (url.pathname === `${this.config.path}/api/logs`) {
+        return this.handleLogsQuery(url);
+      }
+      
+      if (url.pathname === `${this.config.path}/api/logs/stream`) {
+        return this.handleLogsStream(request);
+      }
+      
       return new Response(this.generateHtml(), {
         headers: { 'Content-Type': 'text/html; charset=utf-8' },
       });
     };
+  }
+
+  private handleLogsQuery(url: URL): Response {
+    const buffer = getGlobalLogBuffer();
+    const q = url.searchParams;
+    const num = (key: string): number | undefined => {
+      const v = q.get(key);
+      if (v === null) return undefined;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : undefined;
+    };
+    const entries = buffer.entries({
+      level: q.get('level') ?? undefined,
+      q: q.get('q') ?? undefined,
+      requestId: q.get('requestId') ?? undefined,
+      from: q.get('from') !== null ? Number(q.get('from')) : undefined,
+      to: q.get('to') !== null ? Number(q.get('to')) : undefined,
+      sinceMs: q.get('sinceMs') !== null ? Number(q.get('sinceMs')) : undefined,
+      limit: q.get('limit') !== null ? Number(q.get('limit')) : undefined,
+    });
+    return new Response(JSON.stringify({ entries, total: entries.length }), {
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+
+  private handleLogsStream(request: Request): Response {
+    const buffer = getGlobalLogBuffer();
+    const encoder = new TextEncoder();
+
+    const stream = new ReadableStream({
+      start: (controller) => {
+        controller.enqueue(encoder.encode(': connected\n\n'));
+        const unsubscribe = buffer.subscribe((entry) => {
+          try {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(entry)}\n\n`));
+          } catch {
+            unsubscribe();
+          }
+        });
+        // heartbeat keeps proxies from closing idle streams
+        const heartbeat = setInterval(() => {
+          try {
+            controller.enqueue(encoder.encode(': heartbeat\n\n'));
+          } catch {
+            clearInterval(heartbeat);
+          }
+        }, 15000);
+
+        const cleanup = () => {
+          clearInterval(heartbeat);
+          unsubscribe();
+          try {
+            controller.close();
+          } catch {
+            // already closed
+          }
+        };
+        request.signal.addEventListener('abort', cleanup);
+      },
+    });
+
+    return new Response(stream, {
+      headers: {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+      },
+    });
   }
 }
 

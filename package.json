@@ -1,24 +1,26 @@
 {
   "name": "@galaxy-stack/orbit-devtools",
-  "version": "0.1.6",
+  "version": "0.9.1",
   "description": "Developer tools dashboard for Orbit - routes, DI graph, real-time metrics",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
     ".": {
-      "import": "./dist/index.js",
-      "types": "./dist/index.d.ts"
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
     }
   },
   "scripts": {
     "build": "bun build ./src/index.ts --outdir ./dist --target bun --packages external",
-    "build:types": "tsc --emitDeclarationOnly",
+    "build:types": "bash scripts/build-types.sh",
     "clean": "rm -rf dist",
     "changeset": "changeset"
   },
   "dependencies": {
-    "@galaxy-stack/orbit-core": "^0.1.4",
-    "@galaxy-stack/orbit-common": "^0.1.3"
+    "@galaxy-stack/orbit-core": "^0.2.0",
+    "@galaxy-stack/orbit-common": "^0.1.13",
+    "@galaxy-stack/orbit-logger": "^0.6.0",
+    "@galaxy-stack/orbit-event-bus": "^0.7.0"
   },
   "peerDependencies": {
     "reflect-metadata": "^0.2.0"
@@ -26,6 +28,7 @@
   "devDependencies": {
     "@types/bun": "latest",
     "typescript": "^5.0.0",
+    "graphql": "^16.9.0",
     "reflect-metadata": "^0.2.2",
     "@changesets/cli": "^2.27.0"
   },
@@ -43,7 +46,7 @@
     "url": "git+https://github.com/galaxy-orbit/orbit-devtools.git"
   },
   "bugs": {
-    "url": "https://github.com/galaxy-orbit/orbit/issues"
+    "url": "https://github.com/galaxy-orbit/orbit-cli/issues"
   },
   "homepage": "https://galaxy-orbit-framework.vercel.app"
 }
