@@ -147,3 +147,38 @@ describe('DevtoolsDashboard — createHandler over HTTP', () => {
     expect(html).toContain('empty');
   });
 });
+
+
+describe('DevtoolsDashboard basic auth', () => {
+  test('basic auth protects the dashboard handler when auth.enabled', async () => {
+    const dashboard = createDevtools({
+      path: '/__devtools',
+      auth: { enabled: true, username: 'admin', password: 'secret' },
+    });
+    const handler = dashboard.createHandler();
+    const unauth = await handler(new Request('http://localhost/__devtools'));
+    expect(unauth.status).toBe(401);
+    expect(unauth.headers.get('www-authenticate')).toContain('Basic');
+
+    const bad = await handler(new Request('http://localhost/__devtools', {
+      headers: { Authorization: 'Basic ' + btoa('admin:wrong') },
+    }));
+    expect(bad.status).toBe(401);
+
+    const ok = await handler(new Request('http://localhost/__devtools', {
+      headers: { Authorization: 'Basic ' + btoa('admin:secret') },
+    }));
+    expect(ok.status).toBe(200);
+    expect(await ok.text()).toContain('Orbit Devtools');
+
+    // API endpoints are protected too
+    const apiUnauth = await handler(new Request('http://localhost/__devtools/api/data'));
+    expect(apiUnauth.status).toBe(401);
+  });
+
+  test('auth disabled by default leaves the handler open', async () => {
+    const dashboard = createDevtools({ path: '/__devtools' });
+    const res = await dashboard.createHandler()(new Request('http://localhost/__devtools/api/data'));
+    expect(res.status).toBe(200);
+  });
+});

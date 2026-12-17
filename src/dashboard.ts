@@ -149,11 +149,9 @@ export class DevtoolsDashboard {
     }
   }
 
-  private eventWiring?: { wiring: Array<{ event: string; handlers: Array<{ handler: string }> }> };
-
   /** Publish event-bus wiring (called by the bus on registration when available). */
   setEventWiring(wiring: { wiring: Array<{ event: string; handlers: Array<{ handler: string }> }> }): void {
-    this.eventWiring = wiring;
+    this.eventBusWiring = wiring.wiring;
   }
 
   private findGraphQLSchema(): unknown {
@@ -633,8 +631,36 @@ export class DevtoolsDashboard {
     `;
   }
 
+  /** True when basic auth is configured and the request carries valid credentials. */
+  private isAuthorized(request: Request): boolean {
+    const auth = this.config.auth;
+    if (!auth?.enabled) return true;
+    const header = request.headers.get('authorization') || '';
+    if (!header.startsWith('Basic ')) return false;
+    try {
+      const decoded = atob(header.slice(6).trim());
+      const sep = decoded.indexOf(':');
+      if (sep === -1) return false;
+      const username = decoded.slice(0, sep);
+      const password = decoded.slice(sep + 1);
+      return username === (auth.username ?? '') && password === (auth.password ?? '');
+    } catch {
+      return false;
+    }
+  }
+
   createHandler(): (request: Request) => Promise<Response> {
     return async (request: Request) => {
+      if (!this.isAuthorized(request)) {
+        return new Response(JSON.stringify({ statusCode: 401, message: 'Unauthorized' }), {
+          status: 401,
+          headers: {
+            'Content-Type': 'application/json',
+            'WWW-Authenticate': 'Basic realm="Orbit Devtools"',
+          },
+        });
+      }
+
       const url = new URL(request.url);
       
       if (url.pathname === `${this.config.path}/api/data`) {
@@ -648,32 +674,19 @@ export class DevtoolsDashboard {
           headers: { 'Content-Type': 'application/json' },
         });
       }
-      
+
       if (url.pathname === `${this.config.path}/api/event-bus`) {
         return new Response(JSON.stringify({ wiring: this.eventBusWiring }), {
           headers: { 'Content-Type': 'application/json' },
         });
       }
-      
-      if (url.pathname === `${this.config.path}/api/graphql/schema-graph`) {
-        return new Response(JSON.stringify(this.graphqlSchemaGraph ?? { nodes: [], edges: [] }), {
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-      
-      if (url.pathname === `${this.config.path}/api/modules`) {
-        return new Response(JSON.stringify({ modules: this.data.modules }), {
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-
-      if (url.pathname === `${this.config.path}/api/event-bus`) {
-        return new Response(JSON.stringify(this.eventWiring ?? { wiring: [] }), {
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
 
       if (url.pathname === `${this.config.path}/api/graphql/schema-graph`) {
+        if (this.graphqlSchemaGraph) {
+          return new Response(JSON.stringify(this.graphqlSchemaGraph), {
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
         const schema = this.findGraphQLSchema() as {
           getQueryType?(): unknown;
           getTypeMap?(): Record<string, { name: string; toString(): string }>;
@@ -755,18 +768,21 @@ export class DevtoolsDashboard {
     const q = url.searchParams;
     const num = (key: string): number | undefined => {
       const v = q.get(key);
-      if (v === null) return undefined;
+      if (v === null || v.trim() === '') return undefined;
       const n = Number(v);
       return Number.isFinite(n) ? n : undefined;
     };
+    // Malformed numeric filters are ignored rather than coerced to NaN, which
+    // would otherwise cause LogBuffer to filter out every entry.
+    const limit = num('limit');
     const entries = buffer.entries({
       level: q.get('level') ?? undefined,
       q: q.get('q') ?? undefined,
       requestId: q.get('requestId') ?? undefined,
-      from: q.get('from') !== null ? Number(q.get('from')) : undefined,
-      to: q.get('to') !== null ? Number(q.get('to')) : undefined,
-      sinceMs: q.get('sinceMs') !== null ? Number(q.get('sinceMs')) : undefined,
-      limit: q.get('limit') !== null ? Number(q.get('limit')) : undefined,
+      from: num('from'),
+      to: num('to'),
+      sinceMs: num('sinceMs'),
+      limit: limit !== undefined ? Math.max(0, Math.floor(limit)) : undefined,
     });
     return new Response(JSON.stringify({ entries, total: entries.length }), {
       headers: { 'Content-Type': 'application/json' },

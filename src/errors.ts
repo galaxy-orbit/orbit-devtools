@@ -247,18 +247,20 @@ export function createErrorMiddleware(options?: ErrorFormatterOptions) {
       
       const isProduction = process.env.NODE_ENV === 'production';
       
+      const statusCode = error.status || error.statusCode || 500;
       return new Response(
         JSON.stringify({
-          statusCode: error.status || 500,
+          statusCode,
           message: error.message,
           error: error.name,
+          ...(error.code ? { code: error.code } : {}),
           ...(isProduction ? {} : {
             stack: formatted.stack,
             help: formatted.help,
           }),
         }),
         {
-          status: error.status || 500,
+          status: statusCode,
           headers: { 'Content-Type': 'application/json' },
         }
       );
@@ -267,6 +269,9 @@ export function createErrorMiddleware(options?: ErrorFormatterOptions) {
 }
 
 export class BetterError extends Error {
+  /** HTTP status code used by createErrorMiddleware. Subclasses override this. */
+  readonly statusCode: number = 500;
+
   constructor(
     message: string,
     public code?: string,
@@ -288,12 +293,16 @@ export class BetterError extends Error {
 }
 
 export class ValidationError extends BetterError {
+  override readonly statusCode = 400;
+
   constructor(message: string, public fields: Record<string, string[]>) {
     super(message, 'VALIDATION_ERROR', { fields });
   }
 }
 
 export class NotFoundError extends BetterError {
+  override readonly statusCode = 404;
+
   constructor(resource: string, id?: string) {
     super(
       id ? `${resource} with id ${id} not found` : `${resource} not found`,
@@ -304,18 +313,24 @@ export class NotFoundError extends BetterError {
 }
 
 export class UnauthorizedError extends BetterError {
+  override readonly statusCode = 401;
+
   constructor(message = 'Unauthorized') {
     super(message, 'UNAUTHORIZED');
   }
 }
 
 export class ForbiddenError extends BetterError {
+  override readonly statusCode = 403;
+
   constructor(message = 'Forbidden') {
     super(message, 'FORBIDDEN');
   }
 }
 
 export class ConflictError extends BetterError {
+  override readonly statusCode = 409;
+
   constructor(message: string, resource?: string) {
     super(message, 'CONFLICT', { resource });
   }
