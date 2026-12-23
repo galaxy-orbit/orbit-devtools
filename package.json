@@ -1,6 +1,6 @@
 {
   "name": "@galaxy-stack/orbit-devtools",
-  "version": "0.9.2",
+  "version": "0.9.3",
   "description": "Developer tools dashboard for Orbit - routes, DI graph, real-time metrics",
   "type": "module",
   "main": "./dist/index.js",
@@ -20,13 +20,13 @@
     "changeset": "changeset"
   },
   "dependencies": {
-    "@galaxy-stack/orbit-core": "^0.3.0",
-    "@galaxy-stack/orbit-common": "^0.2.0",
-    "@galaxy-stack/orbit-logger": "^0.6.2",
-    "@galaxy-stack/orbit-event-bus": "^0.7.2"
+    "@galaxy-stack/orbit-core": "^0.4.0",
+    "@galaxy-stack/orbit-common": "^0.3.0",
+    "@galaxy-stack/orbit-logger": "^0.6.3",
+    "@galaxy-stack/orbit-event-bus": "^0.7.3"
   },
   "devDependencies": {
-    "@galaxy-stack/orbit-graphql": "^0.1.16",
+    "@galaxy-stack/orbit-graphql": "^0.1.18",
     "@types/bun": "latest",
     "typescript": "^5.0.0",
     "graphql": "^16.9.0",
@@ -37,7 +37,17 @@
   "peerDependencies": {
     "reflect-metadata": "^0.2.0"
   },
+  "keywords": [
+    "orbit",
+    "bun",
+    "devtools",
+    "dashboard",
+    "debugging",
+    "routes",
+    "di-graph"
+  ],
   "author": "Orbit Team",
+  "sideEffects": false,
   "license": "MIT",
   "publishConfig": {
     "access": "public"
